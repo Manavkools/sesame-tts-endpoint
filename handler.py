@@ -13,20 +13,22 @@ warnings.filterwarnings("ignore")
 
 # Import Sesame CSM model components
 try:
-    # Try to import from the official sesame package
-    from sesame.models import CSM
-    from sesame.data import AudioDataset
-    from sesame.utils import load_audio, save_audio
+    # Import from Hugging Face Transformers (official implementation)
+    from transformers import CsmForConditionalGeneration, AutoProcessor
     SESAME_AVAILABLE = True
+    CSM = CsmForConditionalGeneration
+    PROCESSOR = AutoProcessor
 except ImportError:
     try:
-        # Alternative import paths
+        # Fallback to basic transformers
         from transformers import AutoModel, AutoTokenizer
         SESAME_AVAILABLE = True
         CSM = None
+        PROCESSOR = None
     except ImportError:
-        print("Sesame CSM model not found. Please install sesame package.")
+        print("Transformers not found. Please install transformers package.")
         CSM = None
+        PROCESSOR = None
         SESAME_AVAILABLE = False
 
 class MockSesameModel:
@@ -47,27 +49,32 @@ class MockSesameModel:
 class SesameTTSHandler:
     def __init__(self):
         self.model = None
+        self.processor = None
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.hf_token = os.getenv("HF_TOKEN", "")  # Get token from environment
         self.load_model()
     
     def load_model(self):
         """Load the Sesame CSM 1B model"""
         try:
-            if SESAME_AVAILABLE and CSM is not None:
-                # Initialize the CSM model
-                self.model = CSM.from_pretrained("sesame/csm-1b")
-                self.model.to(self.device)
+            if SESAME_AVAILABLE and CSM is not None and PROCESSOR is not None:
+                # Load the official CSM model from Hugging Face
+                model_id = "sesame/csm-1b"
+                
+                # Load processor
+                self.processor = PROCESSOR.from_pretrained(model_id, token=self.hf_token)
+                
+                # Load model
+                self.model = CSM.from_pretrained(
+                    model_id, 
+                    device_map=self.device,
+                    token=self.hf_token
+                )
                 self.model.eval()
-                print(f"Model loaded successfully on {self.device}")
-            elif SESAME_AVAILABLE:
-                # Fallback to transformers approach
-                from transformers import AutoModel, AutoTokenizer
-                self.model = AutoModel.from_pretrained("sesame/csm-1b")
-                self.model.to(self.device)
-                self.model.eval()
-                print(f"Model loaded via transformers on {self.device}")
+                print(f"Sesame CSM 1B model loaded successfully on {self.device}")
             else:
-                print("Sesame CSM model not available")
+                print("Sesame CSM model not available, using mock model")
+                self.model = MockSesameModel()
         except Exception as e:
             print(f"Error loading model: {e}")
             # Create a mock model for testing
@@ -107,26 +114,63 @@ class SesameTTSHandler:
             if self.model is None:
                 raise Exception("Model not loaded")
             
-            # Prepare inputs for the model
-            with torch.no_grad():
-                # Convert reference audio to tensor
-                if isinstance(reference_audio, np.ndarray):
-                    ref_audio_tensor = torch.from_numpy(reference_audio).float().to(self.device)
-                else:
-                    ref_audio_tensor = reference_audio.to(self.device)
+            # Check if we have the official CSM model
+            if hasattr(self.model, 'generate') and self.processor is not None:
+                # Use the official CSM model with proper conversation format
+                with torch.no_grad():
+                    # Prepare conversation format as per Hugging Face documentation
+                    conversation = []
+                    
+                    # Add reference audio if provided
+                    if reference_audio is not None and len(reference_audio) > 0:
+                        # Convert reference audio to the format expected by CSM
+                        if isinstance(reference_audio, np.ndarray):
+                            ref_audio_tensor = torch.from_numpy(reference_audio).float()
+                        else:
+                            ref_audio_tensor = reference_audio
+                        
+                        # Add reference audio to conversation
+                        conversation.append({
+                            "role": "0",  # Speaker ID
+                            "content": [
+                                {"type": "text", "text": reference_text or "Reference audio"},
+                                {"type": "audio", "path": ref_audio_tensor}
+                            ]
+                        })
+                    
+                    # Add the text to generate
+                    conversation.append({
+                        "role": "0",  # Speaker ID
+                        "content": [{"type": "text", "text": text}]
+                    })
+                    
+                    # Process the conversation
+                    inputs = self.processor.apply_chat_template(
+                        conversation,
+                        tokenize=True,
+                        return_dict=True,
+                    ).to(self.device)
+                    
+                    # Generate audio
+                    generated_audio = self.model.generate(**inputs, output_audio=True)
+                    
+                    # Save and return the audio
+                    if hasattr(self.processor, 'save_audio'):
+                        # Save to temporary file and read back
+                        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_file:
+                            self.processor.save_audio(generated_audio, tmp_file.name)
+                            
+                            # Load the generated audio
+                            waveform, sample_rate = torchaudio.load(tmp_file.name)
+                            os.unlink(tmp_file.name)
+                            
+                            return waveform.numpy()
+                    else:
+                        return generated_audio
+            else:
+                # Fallback to mock model
+                return self.model.generate(text, reference_audio, reference_text)
                 
-                # Generate audio based on text and reference
-                generated_audio = self.model.generate(
-                    text=text,
-                    reference_audio=ref_audio_tensor,
-                    reference_text=reference_text
-                )
-                
-                # Ensure we return numpy array
-                if isinstance(generated_audio, torch.Tensor):
-                    return generated_audio.cpu().numpy()
-                else:
-                    return generated_audio
         except Exception as e:
             print(f"Error generating audio: {e}")
             return None
