@@ -1,0 +1,29 @@
+{
+  "name": "sesame-tts-endpoint",
+  "description": "Sesame CSM 1B Text-to-Speech API with voice cloning",
+  "version": "1.0.0",
+  "runtime": {
+    "python_version": "3.9",
+    "handler": "handler.handler",
+    "timeout": 300,
+    "memory": 8192,
+    "gpu": {
+      "type": "NVIDIA A100",
+      "count": 1
+    }
+  },
+  "environment": {
+    "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512",
+    "CUDA_VISIBLE_DEVICES": "0"
+  },
+  "dependencies": {
+    "requirements_file": "requirements.txt"
+  },
+  "endpoints": [
+    {
+      "path": "/",
+      "method": "POST",
+      "description": "Generate TTS audio with voice cloning"
+    }
+  ]
+}
